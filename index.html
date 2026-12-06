@@ -599,19 +599,10 @@ async function analyzePage() {
       "✅ 새 문제 " + newProblems.length + "개를 인식했습니다.";
 
     // ==================================
-    // 16. 음성 출력
+    // 16. 기기·브라우저 기본 TTS 음성 출력
     // ==================================
 
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-
-      const utterance = new SpeechSynthesisUtterance(
-        output.join(". ")
-      );
-      utterance.lang = "ko-KR";
-      utterance.rate = 1.0;
-      window.speechSynthesis.speak(utterance);
-    }
+    speakWithBasicTTS(output.join(". "));
 
   } catch (error) {
     if (error.name === "AbortError") return;
@@ -622,6 +613,59 @@ async function analyzePage() {
     isProcessing = false;
     activeController = null;
   }
+}
+
+// ========================================
+// 기본 TTS 설정 및 음성 출력
+// ========================================
+
+// 브라우저에 등록된 음성 중 한국어 음성을 우선 사용합니다.
+// 한국어 음성이 없으면 브라우저/기기의 기본 음성을 사용합니다.
+function getBasicKoreanVoice() {
+  if (!("speechSynthesis" in window)) return null;
+
+  const voices = window.speechSynthesis.getVoices() || [];
+  return (
+    voices.find(voice => /^ko(-|_)/i.test(voice.lang) && voice.default) ||
+    voices.find(voice => /^ko(-|_)/i.test(voice.lang)) ||
+    null
+  );
+}
+
+function speakWithBasicTTS(text) {
+  if (!("speechSynthesis" in window) || !text) {
+    console.warn("이 브라우저에서는 기본 TTS를 사용할 수 없습니다.");
+    return;
+  }
+
+  // 이전 정답을 읽는 중이라면 중단하고 새 정답을 읽습니다.
+  const synth = window.speechSynthesis;
+  synth.cancel();
+
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "ko-KR";
+  utterance.rate = 1.0;
+  utterance.pitch = 1.0;
+  utterance.volume = 1.0;
+
+  const voice = getBasicKoreanVoice();
+  if (voice) utterance.voice = voice;
+
+  utterance.onerror = event => {
+    console.warn("기본 TTS 음성 출력 오류:", event.error);
+  };
+
+  // 일부 모바일 브라우저에서 일시 정지 상태로 남는 경우를 대비합니다.
+  if (synth.paused) synth.resume();
+  synth.speak(utterance);
+}
+
+// 일부 브라우저는 음성 목록을 나중에 비동기로 제공합니다.
+// 목록이 준비되면 다음 TTS부터 한국어 음성을 선택할 수 있습니다.
+if ("speechSynthesis" in window) {
+  window.speechSynthesis.onvoiceschanged = () => {
+    console.log("기본 TTS 음성 목록 로딩 완료:", window.speechSynthesis.getVoices().length);
+  };
 }
 
 // ========================================
