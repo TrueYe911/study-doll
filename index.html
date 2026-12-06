@@ -23,7 +23,7 @@
       border-radius: 8px;
       border: none;
       margin: 9px auto;
-      width:  min(92%, 420px);
+      width: min(92%, 420px);
     }
     button {
       background: #10A37F;
@@ -111,17 +111,9 @@ const counterDiv = document.getElementById("counter");
 const startBtn = document.getElementById("startBtn");
 const apiKeyInput = document.getElementById("apiKey");
 
-// 계정에서 사용할 수 있는 모델인지 확인하세요.
 const MODEL = "gpt-4.1";
-
-// 촬영 시작 시각 기준 목표 간격.
-// AI 분석이 10초보다 오래 걸리면 분석이 끝난 직후 다음 촬영을 시작합니다.
 const SCAN_INTERVAL = 10000;
-
-// 긴 변 기준 이미지 최대 크기
 const MAX_LONG_EDGE = 2560;
-
-// 원본 사진의 각 모서리에서 자를 확대 영역 비율
 const CROP_RATIO = 0.62;
 
 // ========================================
@@ -136,7 +128,6 @@ let wakeLock = null;
 let activeController = null;
 let scanCount = 0;
 
-// 전원이 켜져 있는 동안만 중복 문제를 기억합니다.
 const solvedProblems = new Set();
 
 // ========================================
@@ -185,7 +176,6 @@ async function improveCameraFocus() {
       await track.applyConstraints({ advanced });
     }
   } catch (error) {
-    // 기기·브라우저가 해당 카메라 설정을 지원하지 않아도 앱은 계속 작동합니다.
     console.warn("카메라 자동 설정을 적용하지 못했습니다:", error);
   }
 }
@@ -236,8 +226,6 @@ async function startCamera() {
 
   await video.play();
   await improveCameraFocus();
-
-  console.log("실제 카메라 해상도:", video.videoWidth, video.videoHeight);
 }
 
 // ========================================
@@ -587,7 +575,6 @@ async function analyzePage() {
 
     answerDiv.innerText = output.join("\n");
 
-    // 화면 출력에 성공한 문제만 기억 Set에 등록
     for (const item of newProblems) {
       solvedProblems.add(item.key);
     }
@@ -599,10 +586,18 @@ async function analyzePage() {
       "✅ 새 문제 " + newProblems.length + "개를 인식했습니다.";
 
     // ==================================
-    // 16. 기기·브라우저 기본 TTS 음성 출력
-    // ==================================
+    // 16. 기기·브라우저 기본 TTS 음성 출력 (0원 / Web Speech API)
+    // ========================================
 
-    speakWithBasicTTS(output.join(". "));
+    const speechText = newProblems
+      .map(({ problem }) => {
+        const subject = problem.subject || "기타";
+        const number = problem.number ? problem.number + "번, " : "";
+        return subject + " " + number + problem.answer;
+      })
+      .join(". ");
+
+    speakWithBasicTTS(speechText);
 
   } catch (error) {
     if (error.name === "AbortError") return;
@@ -616,35 +611,38 @@ async function analyzePage() {
 }
 
 // ========================================
-// 모바일 브라우저 대응 TTS 설정 및 음성 출력
+// iOS 대응 기본 TTS (speechSynthesis)
 // ========================================
 
-let ttsUnlocked = false;
 let currentUtterance = null;
 let ttsVoiceList = [];
+let speakRetryTimer = null;
 
 function loadTTSVoices() {
   if (!("speechSynthesis" in window)) return [];
-
   ttsVoiceList = window.speechSynthesis.getVoices() || [];
   return ttsVoiceList;
 }
 
 function getBasicKoreanVoice() {
   const voices = loadTTSVoices();
-
   return (
-    voices.find(voice => /^ko([-_]|$)/i.test(voice.lang) && voice.default) ||
+    voices.find(voice => /^ko([-_]|$)/i.test(voice.lang) && voice.localService) ||
     voices.find(voice => /^ko([-_]|$)/i.test(voice.lang)) ||
     null
   );
 }
 
-// 전원 버튼을 누른 순간 음성 엔진을 미리 활성화합니다.
-// 일부 모바일 브라우저는 사용자 동작과 무관한 첫 음성 재생을 제한합니다.
+function sanitizeForTTS(text) {
+  return String(text || "")
+    .replace(/\[|\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function prepareTTS() {
   if (!("speechSynthesis" in window)) {
-    console.warn("이 브라우저는 Web Speech TTS를 지원하지 않습니다.");
+    statusDiv.innerText = "⚠️ 이 브라우저는 기본 음성(TTS)을 지원하지 않습니다.";
     return false;
   }
 
@@ -652,108 +650,101 @@ function prepareTTS() {
   loadTTSVoices();
 
   try {
-    const unlockUtterance = new SpeechSynthesisUtterance(" ");
-    unlockUtterance.lang = "ko-KR";
-    unlockUtterance.volume = 0;
-    unlockUtterance.rate = 1;
+    if (synth.paused) synth.resume();
 
-    unlockUtterance.onend = () => {
-      ttsUnlocked = true;
-      if (synth.paused) synth.resume();
+    // iOS에서는 무음(0)보다 아주 작은 볼륨의 짧은 발화가 오디오 활성에 더 잘 반응합니다.
+    const ping = new SpeechSynthesisUtterance("준비됨");
+    ping.lang = "ko-KR";
+    ping.volume = 0.08;
+    ping.rate = 1.1;
+
+    const voice = getBasicKoreanVoice();
+    if (voice) ping.voice = voice;
+
+    currentUtterance = ping;
+    ping.onend = () => {
+      if (currentUtterance === ping) currentUtterance = null;
+    };
+    ping.onerror = () => {
+      if (currentUtterance === ping) currentUtterance = null;
     };
 
-    unlockUtterance.onerror = event => {
-      console.warn("TTS 초기 활성화 알림:", event.error);
-    };
-
-    synth.cancel();
-    synth.resume();
-    synth.speak(unlockUtterance);
-    ttsUnlocked = true;
-
+    synth.speak(ping);
     return true;
   } catch (error) {
-    console.error("TTS 엔진 초기화 실패:", error);
+    console.warn("TTS 초기화 경고:", error);
     return false;
   }
 }
 
 function speakWithBasicTTS(text) {
-  const spokenText = String(text || "").trim();
+  if (!isRunning) return;
+  if (!("speechSynthesis" in window)) return;
 
-  if (!("speechSynthesis" in window)) {
-    console.warn("이 브라우저에서는 기본 TTS를 사용할 수 없습니다.");
-    return;
-  }
-
-  if (!spokenText) {
-    console.warn("읽을 텍스트가 없습니다.");
-    return;
-  }
+  const cleanedText = sanitizeForTTS(text);
+  if (!cleanedText) return;
 
   const synth = window.speechSynthesis;
+  loadTTSVoices();
 
-  try {
-    // 앞선 음성이 남아 있으면 중단하고 최신 정답을 읽습니다.
-    synth.cancel();
-    if (synth.paused) synth.resume();
+  if (speakRetryTimer !== null) {
+    clearTimeout(speakRetryTimer);
+    speakRetryTimer = null;
+  }
 
-    const utterance = new SpeechSynthesisUtterance(spokenText);
-    currentUtterance = utterance;
+  const startUtterance = () => {
+    if (!isRunning) return;
 
-    utterance.lang = "ko-KR";
-    utterance.rate = 1.0;
-    utterance.pitch = 1.0;
-    utterance.volume = 1.0;
+    try {
+      if (synth.paused) synth.resume();
 
-    const voice = getBasicKoreanVoice();
-    if (voice) {
-      utterance.voice = voice;
-      utterance.lang = voice.lang || "ko-KR";
+      const utterance = new SpeechSynthesisUtterance(cleanedText);
+      currentUtterance = utterance;
+      utterance.lang = "ko-KR";
+      utterance.rate = 1.0;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+
+      const voice = getBasicKoreanVoice();
+      if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang || "ko-KR";
+      }
+
+      utterance.onend = () => {
+        if (currentUtterance === utterance) currentUtterance = null;
+      };
+
+      utterance.onerror = event => {
+        console.warn("TTS 오류:", event.error);
+        if (currentUtterance === utterance) currentUtterance = null;
+        if (synth.paused) synth.resume();
+      };
+
+      synth.speak(utterance);
+
+      // iOS에서 큐가 멈춘 경우 재개 시도
+      window.setTimeout(() => {
+        if (synth.paused) synth.resume();
+      }, 200);
+    } catch (error) {
+      console.warn("TTS 실행 실패:", error);
     }
+  };
 
-    utterance.onstart = () => {
-      console.log("TTS 재생 시작");
-    };
-
-    utterance.onend = () => {
-      console.log("TTS 재생 완료");
-      if (currentUtterance === utterance) {
-        currentUtterance = null;
-      }
-    };
-
-    utterance.onerror = event => {
-      console.error("TTS 음성 출력 오류:", event.error);
-
-      // 일시 정지 상태에 갇힌 브라우저의 복구를 시도합니다.
-      if (synth.paused) synth.resume();
-
-      if (currentUtterance === utterance) {
-        currentUtterance = null;
-      }
-    };
-
-    // 사용자 동작에서 미리 활성화한 음성 엔진을 재개한 뒤 재생합니다.
-    synth.resume();
-    synth.speak(utterance);
-
-    // 일부 모바일 브라우저에서 큐가 멈추는 현상을 한 번 더 복구합니다.
-    window.setTimeout(() => {
-      if (synth.paused) synth.resume();
-    }, 250);
-  } catch (error) {
-    console.error("TTS 실행 실패:", error);
+  // cancel() 직후 바로 speak()를 부르면 iOS에서 씹히는 경우가 있어 짧은 지연을 둡니다.
+  if (synth.speaking || synth.pending) {
+    synth.cancel();
+    speakRetryTimer = window.setTimeout(startUtterance, 120);
+  } else {
+    startUtterance();
   }
 }
 
-// 음성 목록은 브라우저가 비동기로 제공할 수 있습니다.
 if ("speechSynthesis" in window) {
   loadTTSVoices();
-
   window.speechSynthesis.onvoiceschanged = () => {
     loadTTSVoices();
-    console.log("TTS 음성 목록 로딩 완료:", ttsVoiceList.length);
   };
 }
 
@@ -769,8 +760,6 @@ async function scanLoop() {
 
   if (!isRunning) return;
 
-  // 분석 시간이 10초보다 짧으면 남은 시간만 기다립니다.
-  // 분석이 10초 이상 걸렸으면 즉시 다음 촬영을 시작합니다.
   const elapsed = Date.now() - startedAt;
   const delay = Math.max(0, SCAN_INTERVAL - elapsed);
 
@@ -785,6 +774,11 @@ async function stopCamera() {
   if (monitorTimer !== null) {
     clearTimeout(monitorTimer);
     monitorTimer = null;
+  }
+
+  if (speakRetryTimer !== null) {
+    clearTimeout(speakRetryTimer);
+    speakRetryTimer = null;
   }
 
   if (activeController) {
@@ -842,7 +836,6 @@ async function togglePower() {
     return;
   }
 
-  // 비동기 카메라/API 작업 전에 사용자 클릭 동작 안에서 TTS를 먼저 활성화합니다.
   prepareTTS();
 
   startBtn.disabled = true;
@@ -881,7 +874,6 @@ async function togglePower() {
 
 startBtn.addEventListener("click", togglePower);
 
-// 탭으로 돌아왔을 때 화면 꺼짐 방지 잠금을 다시 요청합니다.
 document.addEventListener("visibilitychange", async () => {
   if (isRunning && document.visibilityState === "visible" && !wakeLock) {
     await keepScreenAwake();
