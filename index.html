@@ -32,14 +32,26 @@
       cursor: pointer;
     }
     button:disabled { opacity: .55; cursor: wait; }
-    video {
-      display: block;
+    .video-wrap {
+      position: relative;
       width: 100%;
       max-width: 560px;
       margin: 12px auto;
+    }
+    video {
+      display: block;
+      width: 100%;
       border-radius: 12px;
       border: 2px solid #444;
       background: black;
+    }
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      border-radius: 12px;
     }
     #status {
       margin: 14px auto 8px;
@@ -65,7 +77,7 @@
       max-width: 700px;
     }
     #notice { line-height: 1.55; }
-    #canvas { display: none; }
+    #canvas, #workCanvas { display: none; }
   </style>
 </head>
 <body>
@@ -82,16 +94,22 @@
 
   <button id="startBtn" type="button">인형 전원 켜기</button>
 
-  <video id="video" autoplay playsinline muted></video>
+  <div class="video-wrap">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="overlayCanvas"></canvas>
+  </div>
+
   <canvas id="canvas"></canvas>
+  <canvas id="workCanvas"></canvas>
 
   <div id="status" role="status" aria-live="polite">대기 중...</div>
   <div id="answer" aria-live="polite"></div>
   <div id="memory">기억한 문제: 0개</div>
-  <div id="counter">촬영 횟수: 0회</div>
+  <div id="counter">촬영 횟수: 0회 (스킵: 0회)</div>
 
   <div id="notice">
     카메라 권한과 인터넷 연결이 필요합니다. 카메라 사용은 HTTPS 또는 localhost에서만 가능합니다.<br>
+    고정 카메라 상태에서 책상 위 종이/학습지 영역을 자동 감지하며, 흔들림·저조도·중복 페이지는 자동 제외됩니다.<br>
     개인 테스트용 코드입니다. 웹사이트에 공개 배포하면 브라우저에 입력한 API 키가 노출될 수 있습니다.
   </div>
 
@@ -103,7 +121,9 @@
 // ========================================
 
 const video = document.getElementById("video");
+const overlayCanvas = document.getElementById("overlayCanvas");
 const canvas = document.getElementById("canvas");
+const workCanvas = document.getElementById("workCanvas");
 const statusDiv = document.getElementById("status");
 const answerDiv = document.getElementById("answer");
 const memoryDiv = document.getElementById("memory");
@@ -112,9 +132,24 @@ const startBtn = document.getElementById("startBtn");
 const apiKeyInput = document.getElementById("apiKey");
 
 const MODEL = "gpt-4.1";
-const SCAN_INTERVAL = 10000;
+
+// 1) 촬영 간격 30초
+const SCAN_INTERVAL = 30000;
+
+// 긴 변 기준 이미지 최대 크기
 const MAX_LONG_EDGE = 2560;
-const CROP_RATIO = 0.62;
+
+// 문제별 크롭 최소 크기 및 여백 비율
+const MIN_PROBLEM_CROP_SIZE = 320;
+const CROP_PADDING_RATIO = 0.03;
+
+// 이미지 품질 및 변화 감지 임계값
+const MIN_BRIGHTNESS = 48;          // 너무 어두운 사진 차단 (0~255)
+const MAX_BRIGHTNESS = 246;         // 백색 포화 차단
+const MIN_SHARPNESS = 16;           // 라플라시안 분산 기반 선명도 최소치
+const MAX_FRAME_MOTION = 11.5;      // 연속 프레임 간 흔들림(차이) 최대치
+const MIN_DESK_RATIO = 0.14;        // 화면 내 종이/책상 학습 영역 최소 비율
+const PAGE_SIMILARITY_DIFF = 3.2;   // 이전 분석 페이지와 지문 차이 임계값(미만이면 동일 페이지)
 
 // ========================================
 // 2. 작동 상태
@@ -127,8 +162,12 @@ let monitorTimer = null;
 let wakeLock = null;
 let activeController = null;
 let scanCount = 0;
+let skipCount = 0;
 
-const solvedProblems = new Set();
+// 중복 방지용 상태
+const solvedProblems = new Set();     // 문제 내용 해시/정규화 키
+const seenPageHashes = [];          // 최근 분석한 페이지 시각 지문(dHash) 목록
+let lastAnalyzedFingerprint = null; // 직전 분석 페이지의 32x32 그레이스케일 데이터
 
 // ========================================
 // 3. 화면 꺼짐 방지
@@ -229,10 +268,10 @@ async function startCamera() {
 }
 
 // ========================================
-// 6. 원본 사진 촬영
+// 6. 프레임 캡처 및 화질·흔들림·책상 영역 분석
 // ========================================
 
-function captureOriginal() {
+function grabFrameToCanvas(targetCanvas) {
   if (!video.videoWidth || !video.videoHeight) {
     throw new Error("카메라 영상이 아직 준비되지 않았습니다.");
   }
@@ -241,144 +280,435 @@ function captureOriginal() {
   const height = video.videoHeight;
   const scale = Math.min(1, MAX_LONG_EDGE / Math.max(width, height));
 
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
+  targetCanvas.width = Math.max(1, Math.round(width * scale));
+  targetCanvas.height = Math.max(1, Math.round(height * scale));
 
-  const ctx = canvas.getContext("2d");
+  const ctx = targetCanvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("사진 캡처 기능을 사용할 수 없습니다.");
 
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-  return canvas;
+  ctx.drawImage(video, 0, 0, targetCanvas.width, targetCanvas.height);
+  return targetCanvas;
 }
 
-// ========================================
-// 7. 전체 사진 + 겹치는 확대 사진 4장
-// ========================================
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-function captureImages() {
-  const original = captureOriginal();
-  const images = [
-    original.toDataURL("image/jpeg", 0.94)
-  ];
+// 저해상도 그레이스케일 버퍼 추출 (흔들림, 밝기, 책상 영역, 중복 페이지 판별 공용)
+function extractAnalysisGrid(sourceCanvas, gridW = 160, gridH = 120) {
+  const temp = document.createElement("canvas");
+  temp.width = gridW;
+  temp.height = gridH;
+  const ctx = temp.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(sourceCanvas, 0, 0, gridW, gridH);
 
-  const width = original.width;
-  const height = original.height;
-  const cropWidth = Math.max(1, Math.round(width * CROP_RATIO));
-  const cropHeight = Math.max(1, Math.round(height * CROP_RATIO));
+  const img = ctx.getImageData(0, 0, gridW, gridH).data;
+  const gray = new Float32Array(gridW * gridH);
+  const sat = new Float32Array(gridW * gridH);
 
-  const positions = [
-    [0, 0],
-    [width - cropWidth, 0],
-    [0, height - cropHeight],
-    [width - cropWidth, height - cropHeight]
-  ];
+  for (let i = 0, p = 0; i < img.length; i += 4, p++) {
+    const r = img[i];
+    const g = img[i + 1];
+    const b = img[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    gray[p] = lum;
 
-  for (const [x, y] of positions) {
-    const cropCanvas = document.createElement("canvas");
-    cropCanvas.width = cropWidth;
-    cropCanvas.height = cropHeight;
-
-    const ctx = cropCanvas.getContext("2d");
-    if (!ctx) continue;
-
-    ctx.drawImage(
-      original,
-      x, y, cropWidth, cropHeight,
-      0, 0, cropWidth, cropHeight
-    );
-
-    images.push(cropCanvas.toDataURL("image/jpeg", 0.94));
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    sat[p] = maxC > 0 ? (maxC - minC) / maxC : 0;
   }
 
-  return images;
+  return { gray, sat, width: gridW, height: gridH };
+}
+
+// 2) 고정 카메라 기준 책상 위 학습지/책 영역 감지 (밝고 채도가 낮은 종이/화면 영역 + 텍스트 엣지 밀도)
+function detectDeskStudyRegion(grid) {
+  const { gray, sat, width, height } = grid;
+
+  // 중앙부(책상 중심) 기준 밝기 통계
+  let sumLum = 0;
+  let count = 0;
+  for (let y = Math.floor(height * 0.15); y < Math.floor(height * 0.85); y++) {
+    for (let x = Math.floor(width * 0.15); x < Math.floor(width * 0.85); x++) {
+      sumLum += gray[y * width + x];
+      count++;
+    }
+  }
+  const meanLum = sumLum / Math.max(1, count);
+  const brightThreshold = Math.max(85, Math.min(185, meanLum * 0.88));
+
+  let minX = width, minY = height, maxX = 0, maxY = 0;
+  let paperPixels = 0;
+  let inkEdgeCount = 0;
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = y * width + x;
+      const lum = gray[idx];
+      const s = sat[idx];
+
+      // 종이/교재/태블릿 배경 특성: 주변 대비 일정 밝기 이상 + 낮은 채도(나무 책상/어두운 매트 배제)
+      const isPaperLike = lum >= brightThreshold && s < 0.36;
+
+      if (isPaperLike) {
+        paperPixels++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+
+        // 종이 영역 내부의 글자/선 엣지(대비) 검출
+        const gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
+        const gy = Math.abs(gray[idx + width] - gray[idx - width]);
+        if (gx + gy > 28) {
+          inkEdgeCount++;
+        }
+      }
+    }
+  }
+
+  const totalPixels = (width - 2) * (height - 2);
+  const paperRatio = paperPixels / Math.max(1, totalPixels);
+  const textDensity = inkEdgeCount / Math.max(1, paperPixels);
+
+  // 감지 실패 시 기본 책상 작업 영역(중앙 84%) 반환
+  if (paperRatio < MIN_DESK_RATIO || maxX <= minX || maxY <= minY) {
+    return {
+      detected: false,
+      paperRatio,
+      textDensity,
+      box: { x: 0.08, y: 0.08, w: 0.84, h: 0.84 }
+    };
+  }
+
+  // 감지된 책상 위 학습지 경계에 여유 여백(4%) 추가
+  const padX = 0.04;
+  const padY = 0.04;
+  const normX = Math.max(0, minX / width - padX);
+  const normY = Math.max(0, minY / height - padY);
+  const normR = Math.min(1, maxX / width + padX);
+  const normB = Math.min(1, maxY / height + padY);
+
+  return {
+    detected: true,
+    paperRatio,
+    textDensity,
+    box: {
+      x: normX,
+      y: normY,
+      w: Math.max(0.2, normR - normX),
+      h: Math.max(0.2, normB - normY)
+    }
+  };
+}
+
+// 화면 프리뷰 위에 감지된 책상 학습 영역 표시
+function drawDeskOverlay(region, isValid = true) {
+  const rect = video.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  overlayCanvas.width = rect.width;
+  overlayCanvas.height = rect.height;
+
+  const ctx = overlayCanvas.getContext("2d");
+  ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+  if (!region || !region.box) return;
+
+  const { x, y, w, h } = region.box;
+  const px = x * overlayCanvas.width;
+  const py = y * overlayCanvas.height;
+  const pw = w * overlayCanvas.width;
+  const ph = h * overlayCanvas.height;
+
+  ctx.strokeStyle = isValid ? "#4CD964" : "#FF9500";
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([8, 6]);
+  ctx.strokeRect(px, py, pw, ph);
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = isValid ? "rgba(76, 217, 100, 0.88)" : "rgba(255, 149, 0, 0.88)";
+  ctx.font = "bold 12px system-ui, sans-serif";
+  const label = region.detected ? "책상 학습 영역 감지됨" : "책상 영역 대기 중";
+  ctx.fillRect(px, Math.max(0, py - 20), 130, 20);
+  ctx.fillStyle = "#111";
+  ctx.fillText(label, px + 6, Math.max(14, py - 6));
+}
+
+// 3) 흔들림·밝기·불필요한 사진(빈 책상/손 가림 등) 필터링
+function evaluateFrameQuality(grid1, grid2, deskRegion) {
+  const { gray, width, height } = grid2;
+  const { box } = deskRegion;
+
+  const x0 = Math.floor(box.x * width);
+  const y0 = Math.floor(box.y * height);
+  const x1 = Math.min(width - 1, Math.ceil((box.x + box.w) * width));
+  const y1 = Math.min(height - 1, Math.ceil((box.y + box.h) * height));
+
+  let lumSum = 0;
+  let lapSum = 0;
+  let lapSqSum = 0;
+  let motionSum = 0;
+  let samples = 0;
+
+  for (let y = Math.max(1, y0); y < Math.min(height - 1, y1); y++) {
+    for (let x = Math.max(1, x0); x < Math.min(width - 1, x1); x++) {
+      const idx = y * width + x;
+      const c = gray[idx];
+      lumSum += c;
+
+      // 2차 미분(라플라시안)으로 초점/선명도 측정
+      const lap = Math.abs(
+        4 * c - gray[idx - 1] - gray[idx + 1] - gray[idx - width] - gray[idx + width]
+      );
+      lapSum += lap;
+      lapSqSum += lap * lap;
+
+      // 250ms 간격 두 프레임 차이로 손/책 넘김 흔들림 측정
+      motionSum += Math.abs(c - grid1.gray[idx]);
+      samples++;
+    }
+  }
+
+  const n = Math.max(1, samples);
+  const avgBrightness = lumSum / n;
+  const lapMean = lapSum / n;
+  const sharpness = Math.sqrt(Math.max(0, lapSqSum / n - lapMean * lapMean));
+  const motion = motionSum / n;
+
+  if (avgBrightness < MIN_BRIGHTNESS) {
+    return { ok: false, reason: "조명이 너무 어둡습니다. 스탠드나 조명을 켜주세요." };
+  }
+  if (avgBrightness > MAX_BRIGHTNESS) {
+    return { ok: false, reason: "빛 반사가 너무 심합니다. 조명 각도를 조절해주세요." };
+  }
+  if (motion > MAX_FRAME_MOTION) {
+    return { ok: false, reason: "손 움직임 또는 책 넘김 흔들림이 감지되어 건너뜁니다." };
+  }
+  if (!deskRegion.detected || deskRegion.paperRatio < MIN_DESK_RATIO) {
+    return { ok: false, reason: "책상 위 학습지/교재 영역이 감지되지 않아 건너뜁니다." };
+  }
+  if (deskRegion.textDensity < 0.025) {
+    return { ok: false, reason: "빈 종이 또는 문제 없는 배경으로 판단되어 건너뜁니다." };
+  }
+  if (sharpness < MIN_SHARPNESS) {
+    return { ok: false, reason: "초점이 흐려 선명한 다음 촬영을 기다립니다." };
+  }
+
+  return {
+    ok: true,
+    avgBrightness,
+    sharpness,
+    motion
+  };
+}
+
+// 5) 페이지 단위 중복 분석 방지 (감지된 책상 영역의 32x32 시각 지문 비교)
+function computePageFingerprint(sourceCanvas, box) {
+  const size = 32;
+  const temp = document.createElement("canvas");
+  temp.width = size;
+  temp.height = size;
+  const ctx = temp.getContext("2d", { willReadFrequently: true });
+
+  const sx = Math.round(box.x * sourceCanvas.width);
+  const sy = Math.round(box.y * sourceCanvas.height);
+  const sw = Math.max(1, Math.round(box.w * sourceCanvas.width));
+  const sh = Math.max(1, Math.round(box.h * sourceCanvas.height));
+
+  ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, size, size);
+  const data = ctx.getImageData(0, 0, size, size).data;
+  const fp = new Float32Array(size * size);
+
+  let mean = 0;
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    fp[p] = lum;
+    mean += lum;
+  }
+  mean /= fp.length;
+
+  // 조명 변화 보정을 위해 평균값을 뺀 정규화 지문 생성
+  let hashBits = "";
+  for (let i = 0; i < fp.length; i++) {
+    fp[i] -= mean;
+    if (i % 4 === 0) {
+      hashBits += fp[i] > 0 ? "1" : "0";
+    }
+  }
+
+  return { fp, hashBits };
+}
+
+function isDuplicatePage(currentFp) {
+  if (lastAnalyzedFingerprint) {
+    let diff = 0;
+    for (let i = 0; i < currentFp.fp.length; i++) {
+      diff += Math.abs(currentFp.fp[i] - lastAnalyzedFingerprint.fp[i]);
+    }
+    const meanDiff = diff / currentFp.fp.length;
+    if (meanDiff < PAGE_SIMILARITY_DIFF) {
+      return true;
+    }
+  }
+
+  // 이전에 지나갔던 페이지로 되돌아온 경우도 해밍 거리로 확인
+  for (const prevBits of seenPageHashes) {
+    let hamming = 0;
+    for (let i = 0; i < currentFp.hashBits.length; i++) {
+      if (currentFp.hashBits[i] !== prevBits[i]) hamming++;
+    }
+    if (hamming <= 10) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function registerAnalyzedPage(currentFp) {
+  lastAnalyzedFingerprint = currentFp;
+  seenPageHashes.push(currentFp.hashBits);
+  if (seenPageHashes.length > 30) {
+    seenPageHashes.shift();
+  }
+}
+
+// 감지된 책상 영역만 크롭하여 고화질 페이지 이미지 생성
+function cropDeskPageImage(sourceCanvas, box) {
+  const sx = Math.max(0, Math.round(box.x * sourceCanvas.width));
+  const sy = Math.max(0, Math.round(box.y * sourceCanvas.height));
+  const sw = Math.min(sourceCanvas.width - sx, Math.max(1, Math.round(box.w * sourceCanvas.width)));
+  const sh = Math.min(sourceCanvas.height - sy, Math.max(1, Math.round(box.h * sourceCanvas.height)));
+
+  workCanvas.width = sw;
+  workCanvas.height = sh;
+  const ctx = workCanvas.getContext("2d");
+  ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+  return {
+    dataUrl: workCanvas.toDataURL("image/jpeg", 0.93),
+    width: sw,
+    height: sh
+  };
+}
+
+// 4) 페이지 전체 인식 후 분리된 문제 영역별 개별 크롭 이미지 생성
+function cropProblemRegions(pageCanvas, problems) {
+  const crops = [];
+  const pw = pageCanvas.width;
+  const ph = pageCanvas.height;
+
+  for (let i = 0; i < problems.length; i++) {
+    const p = problems[i];
+    const bbox = Array.isArray(p.bbox) && p.bbox.length === 4 ? p.bbox : null;
+
+    if (!bbox) {
+      crops.push({ index: i, imageUrl: null });
+      continue;
+    }
+
+    let [ymin, xmin, ymax, xmax] = bbox.map(Number);
+    if ([ymin, xmin, ymax, xmax].some(v => Number.isNaN(v))) {
+      crops.push({ index: i, imageUrl: null });
+      continue;
+    }
+
+    // 0~1000 정규화 좌표 또는 0~1 비율 좌표 모두 대응
+    if (Math.max(ymin, xmin, ymax, xmax) > 1.5) {
+      ymin /= 1000;
+      xmin /= 1000;
+      ymax /= 1000;
+      xmax /= 1000;
+    }
+
+    ymin = Math.max(0, Math.min(1, ymin - CROP_PADDING_RATIO));
+    xmin = Math.max(0, Math.min(1, xmin - CROP_PADDING_RATIO));
+    ymax = Math.max(0, Math.min(1, ymax + CROP_PADDING_RATIO));
+    xmax = Math.max(0, Math.min(1, xmax + CROP_PADDING_RATIO));
+
+    const cx = Math.round(xmin * pw);
+    const cy = Math.round(ymin * ph);
+    const cw = Math.max(1, Math.round((xmax - xmin) * pw));
+    const ch = Math.max(1, Math.round((ymax - ymin) * ph));
+
+    if (cw < 40 || ch < 40) {
+      crops.push({ index: i, imageUrl: null });
+      continue;
+    }
+
+    const scale = Math.max(1, MIN_PROBLEM_CROP_SIZE / Math.min(cw, ch));
+    const outW = Math.min(1800, Math.round(cw * scale));
+    const outH = Math.min(1800, Math.round(ch * scale));
+
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = outW;
+    cropCanvas.height = outH;
+    const ctx = cropCanvas.getContext("2d");
+    ctx.drawImage(pageCanvas, cx, cy, cw, ch, 0, 0, outW, outH);
+
+    crops.push({
+      index: i,
+      imageUrl: cropCanvas.toDataURL("image/jpeg", 0.94)
+    });
+  }
+
+  return crops;
 }
 
 // ========================================
-// 8. 전 과목 인식·풀이 프롬프트
+// 7. 1단계(페이지 전체 인식 & 문제 분리) / 2단계(분리 문제 정밀 풀이) 프롬프트
 // ========================================
 
-const PROMPT = `
-너는 학교 학습 자료를 읽고 문제를 해결하는 전 과목 학습 AI다.
-수학뿐 아니라 사진에 보이는 모든 교과목을 판별한다.
+const SEGMENT_PROMPT = `
+너는 책상 위 학습지/교재 페이지 전체를 분석해 개별 문제 영역을 분리하는 AI다.
 
-사진은 최대 5장이다.
-첫 번째는 전체 사진이고 나머지는 전체 사진의 확대 영역이다.
-모두 같은 순간에 촬영한 사진이므로 같은 페이지의 사진으로 취급한다.
+[역할]
+1. 이미지가 학습 자료인지 판별한다 (page / not_page / uncertain).
+2. 페이지에 있는 모든 독립된 문제를 찾아 번호, 과목, 문제 핵심 요약(duplicate_key), 그리고 각 문제의 바운딩 박스(bbox)를 추출한다.
+3. 지문(공통 지문)이 딸린 문제는 지문과 해당 문제를 함께 포함하도록 bbox를 잡는다.
+4. bbox는 [ymin, xmin, ymax, xmax] 형식이며 0부터 1000 사이의 정수로 표현한다.
+5. 문제 내용의 숫자·기호·조건을 조합해 중복 판별용 duplicate_key를 만든다(단순 문제 번호만 쓰지 말 것).
 
-[1. 페이지 판별]
-종이, 책, 학습지, 교과서, 문제집 또는 학습용 화면이 보이면 page로 판단한다.
-학습 자료가 전혀 보이지 않을 때만 not_page로 판단한다.
-너무 흐리거나 어두워 판단하기 어려우면 uncertain으로 판단한다.
-글자가 작거나 흐리다는 이유만으로 학습 자료를 not_page로 판정하지 않는다.
-
-page_status는 page, not_page, uncertain 중 하나다.
-
-[2. 과목 판별]
-각 문제마다 과목을 따로 판별한다.
-가능한 과목 예시:
-국어, 영어, 수학, 통합과학, 물리학, 화학, 생명과학, 지구과학,
-통합사회, 한국사, 세계사, 동아시아사, 정치와 법, 경제, 사회문화,
-생활과 윤리, 윤리와 사상, 지리, 기술·가정, 정보, 도덕, 음악, 미술,
-체육, 제2외국어, 기타 교과목.
-목록에 없는 과목도 문제의 내용에 맞춰 구체적으로 분류한다.
-한 페이지에 여러 과목이 있으면 문제별로 분류한다.
-
-[3. 문제 인식]
-페이지에 있는 문제를 가능한 한 빠짐없이 찾는다.
-문제 번호, 지문, 보기, 선택지, 표, 그래프, 수식, 기호, 그림, 도형,
-빈칸 및 서술 조건을 확인한다.
-전체 사진과 확대 사진을 함께 참고해 문제 영역을 파악한다.
-읽을 수 없는 숫자나 조건을 임의로 만들어내지 않는다.
-문제의 핵심 조건을 판독할 수 없으면 해당 문제는 제외한다.
-같은 문제가 여러 확대 사진에 반복되어도 한 번만 출력한다.
-
-[4. 문제 해결]
-과목의 특성에 맞는 지식과 풀이 방법을 사용한다.
-국어는 지문·문학·문법·어휘·독해를, 영어는 독해·문법·어휘·해석을 해결한다.
-수학은 계산·방정식·함수·도형·확률·통계를 해결한다.
-과학은 개념·계산·실험·자료 해석을 해결한다.
-사회·역사는 개념·사건·자료·지도·경제·정치·윤리 문제를 해결한다.
-그 밖의 과목도 문제의 요구에 맞춰 해결한다.
-계산 결과와 객관식 선택지를 확인한다.
-문제에서 요구하는 답의 형식을 따른다.
-서술형은 요구 조건을 충족하는 간결하고 완성된 답안을 작성한다.
-확실하지 않은 답은 추측하지 말고 제외한다.
-
-[5. 출력]
-기본적으로 정답만 출력한다. 풀이 과정은 출력하지 않는다.
-객관식은 정답 번호와 선택지를 함께 쓴다.
-영어 등 외국어 문제는 문제에서 요구하는 언어로 답한다.
-각 문제에 subject, number, problem_text, duplicate_key, answer를 포함한다.
-duplicate_key는 문제 번호가 아니라 문제 내용과 조건을 바탕으로 만든다.
-같은 문제는 같은 키를 쓰고, 숫자나 조건이 다르면 다른 키를 쓴다.
-
-반드시 JSON 객체만 출력한다. 마크다운 코드블록이나 설명을 붙이지 않는다.
-형식:
+반드시 아래 JSON 형식만 출력하라:
 {
   "page_status": "page",
   "problems": [
     {
-      "subject": "영어",
+      "subject": "수학",
       "number": "1",
-      "problem_text": "문제 내용",
-      "duplicate_key": "문제 내용과 조건을 바탕으로 한 식별값",
-      "answer": "최종 정답"
+      "duplicate_key": "이차방정식x^2-5x+6=0의두근의합",
+      "bbox": [120, 80, 340, 490]
     }
   ]
 }
+`;
 
-학습 자료는 있지만 읽을 수 있는 문제가 없으면:
-{"page_status":"page","problems":[]}
+const SOLVE_PROMPT = `
+너는 전 과목 학습 AI다.
+첫 번째 이미지는 페이지 전체 문맥이고, 두 번째 이미지는 특정 문제 하나만 확대 분리한 이미지다.
+확대된 문제 이미지를 중심으로 정확하게 판독하고 해결하라.
 
-학습 자료가 전혀 없으면:
-{"page_status":"not_page","problems":[]}
+[규칙]
+1. 과목(국어, 영어, 수학, 과학, 사회, 한국사 등)에 맞게 정확히 계산·독해·추론한다.
+2. 읽을 수 없는 숫자나 조건은 임의로 추측하지 말고 판독 불가 시 answer를 빈 문자열("")로 둔다.
+3. 기본적으로 정답만 출력한다. 풀이 과정은 쓰지 않는다.
+4. 객관식은 정답 번호와 선택지를 함께 쓴다(예: ③ 12).
+5. TTS 음성으로 자연스럽게 읽힐 수 있도록 불필요한 특수문자 기호 나열은 피하고 명확하게 작성한다.
+6. duplicate_key는 문제의 실제 수식/지문/선택지 핵심을 반영해 정교하게 보완한다.
 
-판별할 수 없으면:
-{"page_status":"uncertain","problems":[]}
+반드시 JSON 객체만 출력하라:
+{
+  "subject": "수학",
+  "number": "1",
+  "problem_text": "문제 핵심 텍스트",
+  "duplicate_key": "정교화된 중복 방지 키",
+  "answer": "최종 정답"
+}
 `;
 
 // ========================================
-// 9. AI 응답 JSON 추출
+// 8. AI 응답 파싱 및 API 호출 헬퍼
 // ========================================
 
 function parseAIJson(rawText) {
@@ -407,25 +737,56 @@ function extractOutputText(data) {
     .flatMap(item => item.content || [])
     .filter(item => item.type === "output_text")
     .map(item => item.text || "")
-    .join("\n")
+    .join("
+")
     .trim();
 }
 
+async function callOpenAI(apiKey, content, signal) {
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer " + apiKey
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      input: [{ role: "user", content }],
+      text: { format: { type: "json_object" } }
+    })
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error?.message || "API 요청에 실패했습니다.");
+  }
+
+  return parseAIJson(extractOutputText(data));
+}
+
 // ========================================
-// 10. 중복 문제 판별
+// 9. 중복 문제 판별
 // ========================================
 
-function normalizeProblem(value) {
-  return String(value || "")
+function normalizeProblemKey(subject, duplicateKey, problemText = "") {
+  const base = (duplicateKey || problemText || "")
     .normalize("NFKC")
     .toLowerCase()
     .replace(/\s+/g, "")
-    .replace(/[.,!?;:'"()[\]{}<>，。！？、]/g, "")
+    .replace(/[.,!?;:'"()[\]{}<>，。！？、·\-_=+]/g, "")
     .trim();
+
+  if (!base) return "";
+  return String(subject || "기타").trim() + ":" + base;
+}
+
+function updateCounterDisplay() {
+  counterDiv.innerText = `촬영 횟수: ${scanCount}회 (필터/중복 스킵: ${skipCount}회)`;
 }
 
 // ========================================
-// 11. 사진 분석
+// 10. 전체 파이프라인 실행
 // ========================================
 
 async function analyzePage() {
@@ -440,168 +801,196 @@ async function analyzePage() {
   isProcessing = true;
 
   try {
-    statusDiv.innerText = "📷 고화질 사진 촬영 중...";
+    statusDiv.innerText = "📷 책상 영역 및 프레임 안정성 확인 중...";
 
-    const images = captureImages();
+    // 1차 프레임과 250ms 후 2차 프레임을 비교해 흔들림 및 책상 영역 감지
+    const frame1 = grabFrameToCanvas(canvas);
+    const grid1 = extractAnalysisGrid(frame1);
+
+    await sleep(250);
+    if (!isRunning) return;
+
+    const frame2 = grabFrameToCanvas(canvas);
+    const grid2 = extractAnalysisGrid(frame2);
+
+    const deskRegion = detectDeskStudyRegion(grid2);
+    const quality = evaluateFrameQuality(grid1, grid2, deskRegion);
+    drawDeskOverlay(deskRegion, quality.ok);
+
+    if (!quality.ok) {
+      skipCount += 1;
+      updateCounterDisplay();
+      statusDiv.innerText = "⏭️ " + quality.reason;
+      return;
+    }
+
+    // 페이지 중복 체크
+    const currentPageFp = computePageFingerprint(frame2, deskRegion.box);
+    if (isDuplicatePage(currentPageFp)) {
+      skipCount += 1;
+      updateCounterDisplay();
+      statusDiv.innerText = "🔁 이전과 동일한 페이지입니다. 중복 분석을 건너뜁니다.";
+      return;
+    }
+
     scanCount += 1;
-    counterDiv.innerText = "촬영 횟수: " + scanCount + "회";
+    updateCounterDisplay();
 
-    statusDiv.innerText = "🧠 전체 사진과 확대 사진 분석 중...";
+    // 감지된 책상 학습 영역 크롭
+    const deskPage = cropDeskPageImage(frame2, deskRegion.box);
+
+    statusDiv.innerText = "🧠 1단계: 페이지 전체 인식 및 문제별 영역 분리 중...";
 
     const controller = new AbortController();
     activeController = controller;
 
-    const content = [
-      { type: "input_text", text: PROMPT }
-    ];
+    // 1단계: 페이지 전체에서 문제 목록과 위치(bbox) 분리
+    const segmentResult = await callOpenAI(
+      apiKey,
+      [
+        { type: "input_text", text: SEGMENT_PROMPT },
+        { type: "input_image", image_url: deskPage.dataUrl, detail: "high" }
+      ],
+      controller.signal
+    );
 
-    images.forEach((imageData, index) => {
-      content.push({
-        type: "input_text",
-        text: index === 0
-          ? "다음은 페이지 전체 사진입니다."
-          : "다음은 전체 사진의 확대 영역 " + index + "입니다."
-      });
-      content.push({
-        type: "input_image",
-        image_url: imageData,
-        detail: "high"
-      });
-    });
-
-    const response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + apiKey
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        input: [
-          {
-            role: "user",
-            content
-          }
-        ],
-        text: {
-          format: { type: "json_object" }
-        }
-      })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error?.message || "API 요청에 실패했습니다.");
+    if (segmentResult.page_status === "not_page") {
+      skipCount += 1;
+      updateCounterDisplay();
+      statusDiv.innerText = "📷 책상 위에 학습 자료가 없습니다. 다음 촬영을 기다립니다.";
+      return;
     }
 
-    const rawText = extractOutputText(data);
-    const result = parseAIJson(rawText);
-
-    const problems = Array.isArray(result.problems)
-      ? result.problems
+    const detectedProblems = Array.isArray(segmentResult.problems)
+      ? segmentResult.problems
       : [];
 
-    // ==================================
-    // 12. 잡사진 판별
-    // ==================================
-
-    if (result.page_status === "not_page") {
-      statusDiv.innerText =
-        "📷 학습 자료가 보이지 않습니다. 다음 촬영을 기다립니다.";
+    if (detectedProblems.length === 0) {
+      if (segmentResult.page_status === "page") {
+        registerAnalyzedPage(currentPageFp);
+      }
+      statusDiv.innerText = "📖 페이지를 확인했으나 풀 수 있는 새 문제가 없습니다.";
       return;
     }
 
-    if (!["page", "uncertain"].includes(result.page_status)) {
-      throw new Error("페이지 판별 결과가 올바르지 않습니다.");
+    // 1단계에서 이미 푼 문제로 판별된 항목은 2단계 정밀 풀이 호출 전 사전 차단
+    const candidateProblems = [];
+    for (const item of detectedProblems) {
+      const prelimKey = normalizeProblemKey(item.subject, item.duplicate_key);
+      if (prelimKey && solvedProblems.has(prelimKey)) {
+        continue;
+      }
+      candidateProblems.push(item);
     }
 
-    // ==================================
-    // 13. 문제 유무 확인
-    // ==================================
-
-    if (problems.length === 0) {
-      statusDiv.innerText = result.page_status === "uncertain"
-        ? "🔍 페이지 판별이 불확실합니다. 다음 촬영에서 다시 확인합니다."
-        : "📖 학습 자료를 확인했지만 읽을 수 있는 문제가 없습니다.";
+    if (candidateProblems.length === 0) {
+      registerAnalyzedPage(currentPageFp);
+      statusDiv.innerText = "✅ 이 페이지의 모든 문제는 이미 풀이했습니다.";
       return;
     }
 
-    // ==================================
-    // 14. 새 문제만 추출
-    // ==================================
+    // 분리된 문제 영역별 개별 확대 크롭 생성
+    const problemCrops = cropProblemRegions(workCanvas, candidateProblems);
 
-    const newProblems = [];
+    statusDiv.innerText = `🧩 2단계: 분리된 문제 ${candidateProblems.length}개 개별 정밀 풀이 중...`;
 
-    for (const problem of problems) {
-      if (
-        !problem ||
-        !problem.problem_text ||
-        !problem.answer ||
-        !problem.duplicate_key
-      ) {
+    // 2단계: 분리된 문제별 병렬 정밀 풀이
+    const solveTasks = candidateProblems.map(async (item, idx) => {
+      const cropInfo = problemCrops[idx];
+      const msgContent = [
+        {
+          type: "input_text",
+          text: `${SOLVE_PROMPT}
+대상 문제 번호: ${item.number || "미상"}, 예상 과목: ${item.subject || "기타"}`
+        },
+        {
+          type: "input_text",
+          text: "1) 페이지 전체 문맥 이미지:"
+        },
+        {
+          type: "input_image",
+          image_url: deskPage.dataUrl,
+          detail: "low"
+        }
+      ];
+
+      if (cropInfo && cropInfo.imageUrl) {
+        msgContent.push({
+          type: "input_text",
+          text: "2) 분리 확대된 개별 문제 이미지:"
+        });
+        msgContent.push({
+          type: "input_image",
+          image_url: cropInfo.imageUrl,
+          detail: "high"
+        });
+      }
+
+      const solved = await callOpenAI(apiKey, msgContent, controller.signal);
+      return {
+        raw: item,
+        solved
+      };
+    });
+
+    const settled = await Promise.allSettled(solveTasks);
+    const newlySolved = [];
+
+    for (const res of settled) {
+      if (res.status !== "fulfilled" || !res.value?.solved) continue;
+      const { raw, solved } = res.value;
+
+      const answerText = String(solved.answer || "").trim();
+      if (!answerText) continue;
+
+      const subject = String(solved.subject || raw.subject || "기타").trim();
+      const number = String(solved.number || raw.number || "").trim();
+
+      const key1 = normalizeProblemKey(subject, raw.duplicate_key);
+      const key2 = normalizeProblemKey(subject, solved.duplicate_key, solved.problem_text);
+
+      if ((key1 && solvedProblems.has(key1)) || (key2 && solvedProblems.has(key2))) {
         continue;
       }
 
-      const subject = String(problem.subject || "기타");
-      const key = normalizeProblem(
-        subject + ":" + problem.duplicate_key
-      );
-
-      if (!key || solvedProblems.has(key)) continue;
-
-      newProblems.push({ key, problem });
+      newlySolved.push({
+        keys: [key1, key2].filter(Boolean),
+        subject,
+        number,
+        answer: answerText
+      });
     }
 
-    if (newProblems.length === 0) {
-      statusDiv.innerText =
-        "✅ 이미 처리한 문제이거나 판독할 수 있는 새 문제가 없습니다.";
+    // 페이지 지문 등록 (전체 페이지 중복 재분석 방지)
+    registerAnalyzedPage(currentPageFp);
+
+    if (newlySolved.length === 0) {
+      statusDiv.innerText = "✅ 새로운 문제가 없거나 이미 기억된 문제입니다.";
       return;
     }
 
-    // ==================================
-    // 15. 정답 표시
-    // ==================================
-
-    const output = newProblems.map(({ problem }) => {
-      const subject = problem.subject || "기타";
-      const number = problem.number
-        ? problem.number + "번: "
-        : "";
-
-      return "[" + subject + "] " + number + problem.answer;
+    // 결과 표시 및 기억 저장
+    const displayLines = newlySolved.map(item => {
+      const numLabel = item.number ? `${item.number}번: ` : "";
+      return `[${item.subject}] ${numLabel}${item.answer}`;
     });
 
-    answerDiv.innerText = output.join("\n");
+    answerDiv.innerText = displayLines.join("\n");
 
-    for (const item of newProblems) {
-      solvedProblems.add(item.key);
+    for (const item of newlySolved) {
+      for (const k of item.keys) {
+        solvedProblems.add(k);
+      }
     }
 
-    memoryDiv.innerText =
-      "기억한 문제: " + solvedProblems.size + "개";
+    memoryDiv.innerText = `기억한 문제: ${solvedProblems.size}개`;
+    statusDiv.innerText = `✅ 새 문제 ${newlySolved.length}개 풀이 완료 (다음 촬영까지 30초 대기)`;
 
-    statusDiv.innerText =
-      "✅ 새 문제 " + newProblems.length + "개를 인식했습니다.";
-
-    // ==================================
-    // 16. 기기·브라우저 기본 TTS 음성 출력 (0원 / Web Speech API)
-    // ========================================
-
-    const speechText = newProblems
-      .map(({ problem }) => {
-        const subject = problem.subject || "기타";
-        const number = problem.number ? problem.number + "번, " : "";
-        return subject + " " + number + problem.answer;
-      })
-      .join(". ");
-
-    speakWithBasicTTS(speechText);
+    // 6) 개선된 TTS 음성 출력 (자연스러운 한국어 읽기 변환 + 문장 분할 순차 재생)
+    speakProblemsNaturally(newlySolved);
 
   } catch (error) {
     if (error.name === "AbortError") return;
-
     console.error(error);
     statusDiv.innerText = "❌ 오류: " + error.message;
   } finally {
@@ -611,12 +1000,13 @@ async function analyzePage() {
 }
 
 // ========================================
-// iOS 대응 기본 TTS (speechSynthesis)
+// 11. TTS 음성 출력 개선 (기호/수식 자연어 변환 + 문장 단위 순차 큐 + 멈춤 방지)
 // ========================================
 
-let currentUtterance = null;
+let ttsUnlocked = false;
 let ttsVoiceList = [];
-let speakRetryTimer = null;
+let ttsKeepAliveTimer = null;
+let ttsSessionId = 0;
 
 function loadTTSVoices() {
   if (!("speechSynthesis" in window)) return [];
@@ -624,121 +1014,151 @@ function loadTTSVoices() {
   return ttsVoiceList;
 }
 
-function getBasicKoreanVoice() {
+function getBestKoreanVoice() {
   const voices = loadTTSVoices();
+  const koVoices = voices.filter(v => /^ko([-_]|$)/i.test(v.lang));
+  if (koVoices.length === 0) return null;
+
+  // 자연스러운 고품질 한국어 음성 우선 선택 (Google / Yuna / Sora / Heami 등)
   return (
-    voices.find(voice => /^ko([-_]|$)/i.test(voice.lang) && voice.localService) ||
-    voices.find(voice => /^ko([-_]|$)/i.test(voice.lang)) ||
-    null
+    koVoices.find(v => /google|natural|neural|yuna|sora|heami/i.test(v.name)) ||
+    koVoices.find(v => v.default) ||
+    koVoices[0]
   );
 }
 
-function sanitizeForTTS(text) {
+// 수식·기호·객관식 번호를 TTS가 자연스럽게 읽도록 전처리
+function formatTextForSpeech(text) {
   return String(text || "")
-    .replace(/\[|\]/g, " ")
+    .replace(/①/g, "1번, ")
+    .replace(/②/g, "2번, ")
+    .replace(/③/g, "3번, ")
+    .replace(/④/g, "4번, ")
+    .replace(/⑤/g, "5번, ")
+    .replace(/≠/g, " 같지 않다 ")
+    .replace(/≤/g, " 이하 ")
+    .replace(/≥/g, " 이상 ")
+    .replace(/±/g, " 플러스 마이너스 ")
+    .replace(/×/g, " 곱하기 ")
+    .replace(/÷/g, " 나누기 ")
+    .replace(/√/g, " 루트 ")
+    .replace(/π/g, " 파이 ")
+    .replace(/°/g, "도")
+    .replace(/\^2/g, "의 제곱")
+    .replace(/\^3/g, "의 세제곱")
+    .replace(/\^(\d+)/g, "의 $1제곱")
+    .replace(/(\d+)\s*\/\s*(\d+)/g, "$2분의 $1")
+    .replace(/=/g, " 는 ")
+    .replace(/\+/g, " 더하기 ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function prepareTTS() {
-  if (!("speechSynthesis" in window)) {
-    statusDiv.innerText = "⚠️ 이 브라우저는 기본 음성(TTS)을 지원하지 않습니다.";
-    return false;
+function stopTTS() {
+  ttsSessionId += 1;
+  if (ttsKeepAliveTimer !== null) {
+    clearInterval(ttsKeepAliveTimer);
+    ttsKeepAliveTimer = null;
   }
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+function prepareTTS() {
+  if (!("speechSynthesis" in window)) return false;
 
   const synth = window.speechSynthesis;
   loadTTSVoices();
 
   try {
-    if (synth.paused) synth.resume();
+    const unlockUtterance = new SpeechSynthesisUtterance(" ");
+    unlockUtterance.lang = "ko-KR";
+    unlockUtterance.volume = 0;
+    unlockUtterance.rate = 1.0;
 
-    // iOS에서는 무음(0)보다 아주 작은 볼륨의 짧은 발화가 오디오 활성에 더 잘 반응합니다.
-    const ping = new SpeechSynthesisUtterance("준비됨");
-    ping.lang = "ko-KR";
-    ping.volume = 0.08;
-    ping.rate = 1.1;
-
-    const voice = getBasicKoreanVoice();
-    if (voice) ping.voice = voice;
-
-    currentUtterance = ping;
-    ping.onend = () => {
-      if (currentUtterance === ping) currentUtterance = null;
-    };
-    ping.onerror = () => {
-      if (currentUtterance === ping) currentUtterance = null;
+    unlockUtterance.onend = () => {
+      ttsUnlocked = true;
+      if (synth.paused) synth.resume();
     };
 
-    synth.speak(ping);
+    synth.cancel();
+    synth.resume();
+    synth.speak(unlockUtterance);
+    ttsUnlocked = true;
     return true;
   } catch (error) {
-    console.warn("TTS 초기화 경고:", error);
+    console.error("TTS 엔진 초기화 실패:", error);
     return false;
   }
 }
 
-function speakWithBasicTTS(text) {
-  if (!isRunning) return;
-  if (!("speechSynthesis" in window)) return;
+// 긴 텍스트로 인한 브라우저 TTS 끊김 방지를 위해 문제별 문장 단위로 순차 재생
+function speakProblemsNaturally(items) {
+  if (!("speechSynthesis" in window) || !Array.isArray(items) || items.length === 0) {
+    return;
+  }
 
-  const cleanedText = sanitizeForTTS(text);
-  if (!cleanedText) return;
-
+  stopTTS();
+  const currentSession = ttsSessionId;
   const synth = window.speechSynthesis;
-  loadTTSVoices();
+  const voice = getBestKoreanVoice();
 
-  if (speakRetryTimer !== null) {
-    clearTimeout(speakRetryTimer);
-    speakRetryTimer = null;
-  }
+  const sentences = items.map(item => {
+    const subjectPart = item.subject ? `${item.subject}, ` : "";
+    const numberPart = item.number ? `${item.number}번 정답은 ` : "정답은 ";
+    const answerPart = formatTextForSpeech(item.answer);
+    return `${subjectPart}${numberPart}${answerPart}입니다.`;
+  });
 
-  const startUtterance = () => {
-    if (!isRunning) return;
-
-    try {
-      if (synth.paused) synth.resume();
-
-      const utterance = new SpeechSynthesisUtterance(cleanedText);
-      currentUtterance = utterance;
-      utterance.lang = "ko-KR";
-      utterance.rate = 1.0;
-      utterance.pitch = 1.0;
-      utterance.volume = 0.6;
-
-      const voice = getBasicKoreanVoice();
-      if (voice) {
-        utterance.voice = voice;
-        utterance.lang = voice.lang || "ko-KR";
-      }
-
-      utterance.onend = () => {
-        if (currentUtterance === utterance) currentUtterance = null;
-      };
-
-      utterance.onerror = event => {
-        console.warn("TTS 오류:", event.error);
-        if (currentUtterance === utterance) currentUtterance = null;
-        if (synth.paused) synth.resume();
-      };
-
-      synth.speak(utterance);
-
-      // iOS에서 큐가 멈춘 경우 재개 시도
-      window.setTimeout(() => {
-        if (synth.paused) synth.resume();
-      }, 200);
-    } catch (error) {
-      console.warn("TTS 실행 실패:", error);
+  // 크롬/모바일 브라우저의 15초 이상 발화 멈춤 버그 방지용 주기적 resume
+  ttsKeepAliveTimer = setInterval(() => {
+    if (!isRunning || currentSession !== ttsSessionId) {
+      clearInterval(ttsKeepAliveTimer);
+      ttsKeepAliveTimer = null;
+      return;
     }
-  };
+    if (synth.paused) {
+      synth.resume();
+    }
+  }, 3000);
 
-  // cancel() 직후 바로 speak()를 부르면 iOS에서 씹히는 경우가 있어 짧은 지연을 둡니다.
-  if (synth.speaking || synth.pending) {
-    synth.cancel();
-    speakRetryTimer = window.setTimeout(startUtterance, 120);
-  } else {
-    startUtterance();
+  let idx = 0;
+
+  function speakNext() {
+    if (!isRunning || currentSession !== ttsSessionId) return;
+    if (idx >= sentences.length) {
+      if (ttsKeepAliveTimer !== null) {
+        clearInterval(ttsKeepAliveTimer);
+        ttsKeepAliveTimer = null;
+      }
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(sentences[idx]);
+    utterance.lang = voice?.lang || "ko-KR";
+    if (voice) utterance.voice = voice;
+    utterance.rate = 0.96;   // 또렷한 전달을 위해 약간 차분한 속도
+    utterance.pitch = 1.02;
+    utterance.volume = 1.0;
+
+    utterance.onend = () => {
+      idx += 1;
+      setTimeout(speakNext, 220); // 문제 간 자연스러운 쉼표 간격
+    };
+
+    utterance.onerror = event => {
+      console.warn("TTS 문장 재생 오류:", event.error);
+      if (synth.paused) synth.resume();
+      idx += 1;
+      setTimeout(speakNext, 220);
+    };
+
+    synth.resume();
+    synth.speak(utterance);
   }
+
+  speakNext();
 }
 
 if ("speechSynthesis" in window) {
@@ -749,7 +1169,7 @@ if ("speechSynthesis" in window) {
 }
 
 // ========================================
-// 12. 10초 간격 반복 촬영
+// 12. 30초 간격 반복 촬영 루프
 // ========================================
 
 async function scanLoop() {
@@ -776,11 +1196,6 @@ async function stopCamera() {
     monitorTimer = null;
   }
 
-  if (speakRetryTimer !== null) {
-    clearTimeout(speakRetryTimer);
-    speakRetryTimer = null;
-  }
-
   if (activeController) {
     activeController.abort();
     activeController = null;
@@ -793,6 +1208,11 @@ async function stopCamera() {
 
   video.srcObject = null;
 
+  const octx = overlayCanvas.getContext("2d");
+  if (octx) {
+    octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  }
+
   if (wakeLock) {
     try {
       await wakeLock.release();
@@ -802,10 +1222,7 @@ async function stopCamera() {
     wakeLock = null;
   }
 
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-    currentUtterance = null;
-  }
+  stopTTS();
 }
 
 // ========================================
@@ -818,11 +1235,14 @@ async function togglePower() {
     await stopCamera();
 
     solvedProblems.clear();
+    seenPageHashes.length = 0;
+    lastAnalyzedFingerprint = null;
     scanCount = 0;
+    skipCount = 0;
     isProcessing = false;
 
     memoryDiv.innerText = "기억한 문제: 0개";
-    counterDiv.innerText = "촬영 횟수: 0회";
+    updateCounterDisplay();
     answerDiv.innerText = "";
     statusDiv.innerText = "전원이 꺼졌습니다.";
     startBtn.innerText = "인형 전원 켜기";
@@ -837,7 +1257,6 @@ async function togglePower() {
   }
 
   prepareTTS();
-
   startBtn.disabled = true;
 
   try {
@@ -847,14 +1266,18 @@ async function togglePower() {
     await startCamera();
 
     solvedProblems.clear();
+    seenPageHashes.length = 0;
+    lastAnalyzedFingerprint = null;
     scanCount = 0;
+    skipCount = 0;
+
     memoryDiv.innerText = "기억한 문제: 0개";
-    counterDiv.innerText = "촬영 횟수: 0회";
+    updateCounterDisplay();
     answerDiv.innerText = "";
 
     isRunning = true;
     startBtn.innerText = "인형 전원 끄기";
-    statusDiv.innerText = "📖 첫 번째 사진을 촬영합니다.";
+    statusDiv.innerText = "📖 첫 번째 책상 영역을 스캔합니다.";
 
     scanLoop();
 
